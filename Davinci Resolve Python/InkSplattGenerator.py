@@ -1,348 +1,382 @@
 """
-inkSplashGenerator
+InkSplattGenerator
 
-Generates ink splashes for Davinci Resolve fusion module
+Generates animated ink splashes as a DaVinci Resolve Fusion ".setting" file.
+Paste the result into the Fusion node editor (or drag the file onto it).
 
-Author   : Patochun (Patrick M)
-Mail     : ptkmgr@gmail.com
-YT : https://youtu.be/UTj_k62UpUI
-Create   : 2024-04-20
-Version  : 1.0
-Compatibility : DaVinci Resolve v18
+Author        : Patochun (Patrick M)
+Mail          : ptkmgr@gmail.com
+YT           : https://youtu.be/UTj_k62UpUI
+Created       : 2024-04-20
+Version       : 2.0
+Compatibility : DaVinci Resolve v18+
 
 Licence used : Creative Commons CC BY
 Check licence here : https://creativecommons.org
 
 Usage :
-    python inkSplashGenerator.py [inkSplashCount] [framesCount]
-    
-    inkSplashCount => between 8 to 128 provide the bests results
-    framesCount => small equal quickly splash appear than big equal slowly
+    python InkSplattGenerator.py [count] [frames] [options]
+
+    count  => number of ink splashes, 8 to 128 give the best results
+    frames => animation length; small values make splashes appear quickly
+
+    python InkSplattGenerator.py --help    for every option
 """
 
-import sys
+import argparse
 import random
+import subprocess
+import sys
+from string import Template
 
-# Template definitions
-# @xxxx@ are variables
-# Separator "," between template will set by function
-templateStart = """
-{
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+DEFAULT_COUNT = 3
+DEFAULT_FRAMES = 240
+MIN_FRAMES = 30
+DEFAULT_WIDTH = 3840
+DEFAULT_HEIGHT = 2160
+DEFAULT_OUTPUT = "output.setting"
+
+# Splash placement: margin and start/end spread, as a fraction of the height.
+# The X values are derived from the Y values with the aspect ratio so that
+# margins are the same size in pixels on both axes.
+Y_MARGIN = 0.30
+Y_EXPAND = 0.008
+
+# FastNoise randomisation ranges
+SCALE_RANGE = (2.0, 3.0)
+SEETHE_RANGE = (0.0, 10.0)
+SEETHE_RATE_RANGE = (0.01, 0.05)
+GRADIENT_START_RANGE = (0.50, 0.75)
+GRADIENT_END = 1.0
+# Contrast range near the centre and near the margins
+CONTRAST_CENTER = (10.0, 20.0)
+CONTRAST_EDGE = (1.0, 5.0)
+
+# Offset animation (BezierSpline driving FastNoise.Offset)
+OFFSET_START_VALUE = -5
+OFFSET_END_VALUE = 10
+STAGGER_RATIO = 0.10     # first splashes start around 10-20 % of the duration
+END_RATIO = 0.70         # animation ends around 70 % of the duration
+MAX_JITTER = 10          # random shift in frames of the middle and end keys
+
+# Node editor layout
+X_START = 150
+Y_START = 0
+X_SPACE = 100
+Y_SPACE = 25
+
+BACKGROUND_NAME = "PureWhite"
+MULTIMERGE_NAME = "MultiMerging"
+MEDIAOUT_NAME = "MediaOut1"
+
+# ---------------------------------------------------------------------------
+# Templates (Fusion Lua tables). ${xxx} are variables.
+# Nodes are joined with "," by build_setting().
+# ---------------------------------------------------------------------------
+TEMPLATE_SETTING = Template("""{
 	Tools = ordered() {
-"""
-
-templateEnd = """
-    },
-	ActiveTool = "MediaOut1"
+${nodes}
+	},
+	ActiveTool = "${active_tool}"
 }
-"""
+""")
 
-templateFastNoise = """
-		@Name@ = FastNoise {
+TEMPLATE_FAST_NOISE = Template("""		${name} = FastNoise {
 			NameSet = true,
 			Inputs = {
-				GlobalOut = Input { Value = 299, },
-				Width = Input { Value = 3840, },
-				Height = Input { Value = 2160, },
+				GlobalOut = Input { Value = ${global_out}, },
+				Width = Input { Value = ${width}, },
+				Height = Input { Value = ${height}, },
 				UseFrameFormatSettings = Input { Value = 1, },
-				["Gamut.SLogVersion"] = Input { Value = FuID { "SLog2" }, },
 				Detail = Input { Value = 10, },
-				Contrast = Input { Value = @Contrast@, },
+				Contrast = Input { Value = ${contrast}, },
 				Brightness = Input { Value = -0.002, },
-				XScale = Input { Value = @Scale@, },
-				Seethe = Input { Value = @Seethe@, },
-				SeetheRate = Input { Value = @SeetheRate@, },
+				XScale = Input { Value = ${scale}, },
+				Seethe = Input { Value = ${seethe}, },
+				SeetheRate = Input { Value = ${seethe_rate}, },
 				Type = Input { Value = 1, },
 				GradientType = Input { Value = 5, },
-				Start = Input { Value = { @StartX@, @StartY@ }, },
-				End = Input { Value = { @EndX@, @EndY@ }, },
+				Start = Input { Value = { ${start_x}, ${start_y} }, },
+				End = Input { Value = { ${end_x}, ${end_y} }, },
 				Gradient = Input {
 					Value = Gradient {
 						Colors = {
-							[0] = { @GradStart@, @GradStart@, @GradStart@, 1 },
-							[1] = { @GradEnd@, @GradEnd@, @GradEnd@, 1 }
+							[0] = { ${grad_start}, ${grad_start}, ${grad_start}, 1 },
+							[1] = { ${grad_end}, ${grad_end}, ${grad_end}, 1 }
 						}
 					},
 				},
 				Offset = Input {
-					SourceOp = "@OffsetName@",
+					SourceOp = "${offset_name}",
 					Source = "Value",
 				},
 			},
-			ViewInfo = OperatorInfo { Pos = { @OperatorInfoPosX@, @OperatorInfoPosY@ } },
-		}
-"""
+			ViewInfo = OperatorInfo { Pos = { ${pos_x}, ${pos_y} } },
+		}""")
 
-templateBezierSpline = """
-		@Name@ = BezierSpline {
-			SplineColor = { Red = @Red@, Green = @Green@, Blue = @Blue@ },
+TEMPLATE_BEZIER_SPLINE = Template("""		${name} = BezierSpline {
+			SplineColor = { Red = ${red}, Green = ${green}, Blue = ${blue} },
 			CtrlWZoom = false,
 			KeyFrames = {
-				[@StartFrame@] = { -5, RH = { @InterFrame@, 10 }, Flags = { Linear = true } },
-				[@EndFrame@] = { 10, LH = { 140, 10 } }
+				[${start_frame}] = { ${start_value}, RH = { ${inter_frame}, ${end_value} }, Flags = { Linear = true } },
+				[${end_frame}] = { ${end_value}, LH = { ${lh_frame}, ${end_value} } }
 			}
-		}
-"""
+		}""")
 
-templateTransform = """
-		@Name@ = Transform {
-			NameSet = true,
+TEMPLATE_BACKGROUND = Template("""		${name} = Background {
 			Inputs = {
-				Center = Input { Value = { @CenterX@, @CenterY@ }, },
-				Input = Input {
-					SourceOp = "@InkSplashName@",
-					Source = "Output",
-				},
-			},
-			ViewInfo = OperatorInfo { Pos = { @OperatorInfoPosX@, @OperatorInfoPosY@ } },
-		}
-"""
-
-templateBackground = """
-		@Name@ = Background {
-			Inputs = {
-				GlobalOut = Input { Value = 149, },
-				Width = Input { Value = 3840, },
-				Height = Input { Value = 2160, },
+				GlobalOut = Input { Value = ${global_out}, },
+				Width = Input { Value = ${width}, },
+				Height = Input { Value = ${height}, },
 				UseFrameFormatSettings = Input { Value = 1, },
-				["Gamut.SLogVersion"] = Input { Value = FuID { "SLog2" }, },
 				TopLeftRed = Input { Value = 1, },
 				TopLeftGreen = Input { Value = 1, },
 				TopLeftBlue = Input { Value = 1, },
 			},
-			ViewInfo = OperatorInfo { Pos = { @OperatorInfoPosX@, @OperatorInfoPosY@ } },
-		}
-"""
+			ViewInfo = OperatorInfo { Pos = { ${pos_x}, ${pos_y} } },
+		}""")
 
-# template MultiMerge decomposed
-templateMultiMergeStart = """
-		@Name@ = MultiMerge {
+TEMPLATE_MULTI_MERGE = Template("""		${name} = MultiMerge {
 			Inputs = {
 				LayerOrder = Input { Value = ScriptVal { {
-                        [0] = 1
-						} }, },
+					${layer_order}
+				} }, },
 				Background = Input {
-					SourceOp = "@BackgroundName@",
-					Source = "Output",
-				}
-"""
-
-# LayerX sample = Layer1
-# InputNode sample = Transform_2
-# LayerName sample = LayerName1
-templateMultiMergeLayer = """
-				["@LayerX@.Foreground"] = Input {
-					SourceOp = "@InputNode@",
+					SourceOp = "${background_name}",
 					Source = "Output",
 				},
-				["@LayerX@.ApplyMode"] = Input { Value = FuID { "Multiply" }, },
-				@LayerName@ = Input { Value = "@InputNode@ Layer", }
-"""
-
-templateMultiMergeEnd = """
+${layers}
 			},
-			ViewInfo = OperatorInfo { Pos = { @OperatorInfoPosX@, @OperatorInfoPosY@ } },
-		}
-"""
+			ViewInfo = OperatorInfo { Pos = { ${pos_x}, ${pos_y} } },
+		}""")
 
-templateMediaOut = """
-		@Name@ = MediaOut {
+TEMPLATE_MULTI_MERGE_LAYER = Template("""				["Layer${index}.Foreground"] = Input {
+					SourceOp = "${input_node}",
+					Source = "Output",
+				},
+				["Layer${index}.ApplyMode"] = Input { Value = FuID { "Multiply" }, },
+				LayerName${index} = Input { Value = "${input_node} Layer", }""")
+
+TEMPLATE_MEDIA_OUT = Template("""		${name} = MediaOut {
 			Inputs = {
 				Index = Input { Value = "0", },
 				Input = Input {
-					SourceOp = "@SourceNode@",
+					SourceOp = "${source_node}",
 					Source = "Output",
 				},
 			},
-			ViewInfo = OperatorInfo { Pos = { @OperatorInfoPosX@, @OperatorInfoPosY@ } },
-		}
-"""
+			ViewInfo = OperatorInfo { Pos = { ${pos_x}, ${pos_y} } },
+		}""")
 
-# functions
-def CreateInkSplashes(inkSplashCount, framesCount):
+
+# ---------------------------------------------------------------------------
+# Parameter generation (pure, testable)
+# ---------------------------------------------------------------------------
+def fmt(value):
+    """Format a number for the Lua output: integers stay integers, floats get 4 decimals."""
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:.4f}"
+
+
+def splash_name(number):
+    return f"Ink_Splash_{number}"
+
+
+def generate_noise_params(rng, aspect_ratio):
+    """Random FastNoise parameters for one splash."""
+    x_margin = Y_MARGIN / aspect_ratio
+    x_expand = Y_EXPAND * aspect_ratio
+
+    start_x = rng.uniform(x_margin, 1 - x_margin)
+    start_y = rng.uniform(Y_MARGIN, 1 - Y_MARGIN)
+
+    # Contrast depends on the distance from the centre: high near the centre,
+    # low near the margins. proximity is normalised to 0 (centre) .. 1 (corner
+    # of the allowed area).
+    max_distance = (0.5 - x_margin) + (0.5 - Y_MARGIN)
+    proximity = (abs(start_x - 0.5) + abs(start_y - 0.5)) / max_distance
+    contrast_min = CONTRAST_CENTER[0] + (CONTRAST_EDGE[0] - CONTRAST_CENTER[0]) * proximity
+    contrast_max = CONTRAST_CENTER[1] + (CONTRAST_EDGE[1] - CONTRAST_CENTER[1]) * proximity
+
+    return {
+        "contrast": rng.uniform(contrast_min, contrast_max),
+        "scale": rng.uniform(*SCALE_RANGE),
+        "seethe": rng.uniform(*SEETHE_RANGE),
+        "seethe_rate": rng.uniform(*SEETHE_RATE_RANGE),
+        "start_x": start_x,
+        "start_y": start_y,
+        "end_x": start_x + rng.uniform(-x_expand, x_expand),
+        "end_y": start_y + rng.uniform(-Y_EXPAND, Y_EXPAND),
+        "grad_start": rng.uniform(*GRADIENT_START_RANGE),
+        "grad_end": GRADIENT_END,
+    }
+
+
+def generate_spline_frames(rng, number, count, frames):
     """
-    Generate davinci resolve setting fusion file.
+    Key frames of the Offset animation of splash `number` (1-based).
 
-    Args:
-        inkSplashCount  : Count of desired ink Splash(s)
-        framesCount : number of frames
-
-    Note:
-        The YMargin variable allows you to specify the size of the margin in Y as a percentage.
-        The margin in X is calculated from that in Y by applying a ratio.
-
-    Returns:
-        NA
+    Splashes start one after the other, spread over 0 .. ~20 % of the
+    duration, and all end around 70 %. Always returns integers with
+    0 <= start < inter < lh < end < frames.
     """
-    # ---------------------------------------------------------------
-    print("Ink Splash(s) Count :", inkSplashCount)
-    print("Frames Count : ", framesCount)
+    stagger = frames * STAGGER_RATIO
+    end_base = frames * END_RATIO
+    jitter = min(MAX_JITTER, frames * 0.05)
 
-    # Init
-    xStart = 150    # xStart => Most left node position for x
-    yStart = 0      # yStart => Most upper node position for y
-    xSpace = 100    # xSpace => spacing between nodes horizontally
-    ySpace = 25     # ySpace => spacing between nodes vertically
+    start = round(rng.uniform(stagger, 2 * stagger) * number / count)
+    inter_base = (end_base + stagger) / 2
+    inter = round(rng.uniform(inter_base - jitter, inter_base + jitter))
+    end = round(rng.uniform(end_base - jitter, end_base + jitter))
 
-    result = ""
-    
-    # Main loop
-    currentX = xStart - 100
-    currentY = yStart - 25
+    # Enforce ordering whatever the random draws
+    start = max(0, start)
+    inter = max(inter, start + 1)
+    end = min(max(end, inter + 3), frames - 1)
+    # Left handle of the end key, about a third of the way back to inter
+    lh = end - max(1, round((end - inter) / 3))
 
-    backGroundName = "PureWhite"
+    return {"start_frame": start, "inter_frame": inter, "lh_frame": lh, "end_frame": end}
 
-    # Generate fastNoise + BezierSpline + Transform
-    for i in range(inkSplashCount):
-        inkSplashCurrentNumber = i+1
-        currentY += ySpace
-        print("Generate Ink Splash number :", inkSplashCurrentNumber)
-        
-        # Append the FastNoise node
-        fastNoiseText = templateFastNoise
-        fastNoiseName = "Ink_Splash_" + str(inkSplashCurrentNumber)
-        fastNoisePosX = xStart
-        fastNoisePosY = currentY
-        bezierSplineName = fastNoiseName + "_Offset"
-        fastNoiseText = fastNoiseText.replace( "@Name@", fastNoiseName)
-        fastNoiseText = fastNoiseText.replace( "@OffsetName@", bezierSplineName)
-        fastNoiseText = fastNoiseText.replace( "@OperatorInfoPosX@", str(fastNoisePosX))
-        fastNoiseText = fastNoiseText.replace( "@OperatorInfoPosY@", str(fastNoisePosY))
 
-        # Margin in percent
-        UHDRatio = 3840/2160
-        YMargin = 0.30
-        XMargin = YMargin / UHDRatio
-        YExpand = 0.008
-        XExpand = YExpand * UHDRatio
-                        
-        fastNoiseScale = random.uniform(2, 3)
-        fastNoiseSeethe = random.uniform(0, 10)
-        fastNoiseSeetheRate = random.uniform(0.01, 0.05)
-        fastNoiseStartX = random.uniform(XMargin, 1 - XMargin)
-        fastNoiseStartY = random.uniform(YMargin, 1 - YMargin)
-        fastNoiseEndX = fastNoiseStartX + random.uniform(-XExpand, XExpand)
-        fastNoiseEndY = fastNoiseStartY + random.uniform(-YExpand, YExpand)
-        fastNoiseGradStart = random.uniform(0.50, 0.75)
-        fastNoiseGradEnd = random.uniform(1, 1)
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+def render(template, **values):
+    return template.substitute({k: fmt(v) if isinstance(v, (int, float)) else v
+                                for k, v in values.items()})
 
-        # fastNoiseContrast must be proportional to location of noise cloud
-        # 10 to 20 if location is close the center
-        # 1 to 5 if location if far from the center (or near the margin)
-        # centerProximity give a value from 0 to 1, mean 0 is close the center and 1 is the most far possible considering the margins
-        centerProximity = abs(fastNoiseStartX - 0.5) + abs(fastNoiseStartY - 0.5)
-        noiseContrastMini = (1 - centerProximity) * 10
-        noiseContrastMaxi = (1 - centerProximity) * 20
-        fastNoiseContrast = random.uniform(noiseContrastMini, noiseContrastMaxi)
 
-        fastNoiseText = fastNoiseText.replace( "@Contrast@", str(fastNoiseContrast))
-        fastNoiseText = fastNoiseText.replace( "@Scale@", str(fastNoiseScale))
-        fastNoiseText = fastNoiseText.replace( "@Seethe@", str(fastNoiseSeethe))
-        fastNoiseText = fastNoiseText.replace( "@SeetheRate@", str(fastNoiseSeetheRate))
-        fastNoiseText = fastNoiseText.replace( "@StartX@", str(fastNoiseStartX))
-        fastNoiseText = fastNoiseText.replace( "@StartY@", str(fastNoiseStartY))
-        fastNoiseText = fastNoiseText.replace( "@EndX@", str(fastNoiseEndX))
-        fastNoiseText = fastNoiseText.replace( "@EndY@", str(fastNoiseEndY))
-        fastNoiseText = fastNoiseText.replace( "@GradStart@", str(fastNoiseGradStart))
-        fastNoiseText = fastNoiseText.replace( "@GradEnd@", str(fastNoiseGradEnd))
+def build_setting(count, frames, width=DEFAULT_WIDTH, height=DEFAULT_HEIGHT, rng=None):
+    """Return the full Fusion .setting text for `count` splashes over `frames` frames."""
+    if count < 1:
+        raise ValueError("count must be at least 1")
+    if frames < MIN_FRAMES:
+        raise ValueError(f"frames must be at least {MIN_FRAMES}")
+    rng = rng or random.Random()
+    aspect_ratio = width / height
+    global_out = frames - 1
+    nodes = []
 
-        result = result + fastNoiseText[:-1] + ","
+    # FastNoise + BezierSpline for each splash
+    for number in range(1, count + 1):
+        name = splash_name(number)
+        offset_name = name + "_Offset"
+        pos_y = Y_START + (number - 1) * Y_SPACE
 
-        # Append the BezierSpline linked with the previous FastNoise
-        bezierSplineText = templateBezierSpline
-        bezierSplineText = bezierSplineText.replace( "@Name@", bezierSplineName)
-        bezierSplineRed = random.uniform(20, 235)
-        bezierSplineGreen = random.uniform(20, 235)
-        bezierSplineBlue = random.uniform(20, 235)
-        bezierSplineText = bezierSplineText.replace( "@Red@", str(bezierSplineRed))
-        bezierSplineText = bezierSplineText.replace( "@Green@", str(bezierSplineGreen))
-        bezierSplineText = bezierSplineText.replace( "@Blue@", str(bezierSplineBlue))
-        bSStart = framesCount // 10
-        bSEnd = int(framesCount - (framesCount * 0.3))
-        bSInter = (bSEnd + bSStart) // 2
-        bezierSplineStartFrame = (random.uniform(bSStart, bSStart * 2) // inkSplashCount) * inkSplashCurrentNumber
-        bezierSplineInterFrame = random.uniform(bSInter - 10, bSInter + 10)
-        bezierSplineEndFrame = random.uniform(bSEnd - 10, bSEnd + 10)
-        bezierSplineText = bezierSplineText.replace( "@StartFrame@", str(bezierSplineStartFrame))
-        bezierSplineText = bezierSplineText.replace( "@InterFrame@", str(bezierSplineInterFrame))
-        bezierSplineText = bezierSplineText.replace( "@EndFrame@", str(bezierSplineEndFrame))
+        nodes.append(render(
+            TEMPLATE_FAST_NOISE,
+            name=name, offset_name=offset_name,
+            global_out=global_out, width=width, height=height,
+            pos_x=X_START, pos_y=pos_y,
+            **generate_noise_params(rng, aspect_ratio),
+        ))
+        nodes.append(render(
+            TEMPLATE_BEZIER_SPLINE,
+            name=offset_name,
+            red=rng.randint(20, 235), green=rng.randint(20, 235), blue=rng.randint(20, 235),
+            start_value=OFFSET_START_VALUE, end_value=OFFSET_END_VALUE,
+            **generate_spline_frames(rng, number, count, frames),
+        ))
 
-        result = result + bezierSplineText[:-1] + ","
+    last_y = Y_START + (count - 1) * Y_SPACE
+    merge_x = X_START + X_SPACE
 
-    # Generate multimerging node
-    multiMergeText = templateMultiMergeStart
-    multiMergeName = "MultiMerging"
-    multiMergeBackgroundName = backGroundName
-    multiMergeText = multiMergeText.replace( "@Name@", multiMergeName)
-    multiMergeText = multiMergeText.replace( "@BackgroundName@", multiMergeBackgroundName)
-    multiMergeText = multiMergeText[:-1] + ","
+    # MultiMerge of every splash on the background
+    layers = ",\n".join(
+        render(TEMPLATE_MULTI_MERGE_LAYER, index=number, input_node=splash_name(number))
+        for number in range(1, count + 1)
+    )
+    layer_order = ", ".join(f"[{i}] = {i + 1}" for i in range(count))
+    nodes.append(render(
+        TEMPLATE_MULTI_MERGE,
+        name=MULTIMERGE_NAME, background_name=BACKGROUND_NAME,
+        layer_order=layer_order, layers=layers,
+        pos_x=merge_x, pos_y=last_y,
+    ))
 
-    for i in range(inkSplashCount):
-        inkSplashCurrentNumber = i+1
-        LayerText = templateMultiMergeLayer
-        LayerText_LayerX = "Layer" + str(inkSplashCurrentNumber)
-        LayerText_InputNode = "Ink_Splash_" + str(inkSplashCurrentNumber)
-        LayerText_LayerName = "LayerName" + str(inkSplashCurrentNumber)
-        LayerText = LayerText.replace( "@LayerX@", LayerText_LayerX)
-        LayerText = LayerText.replace( "@InputNode@", LayerText_InputNode)
-        LayerText = LayerText.replace( "@LayerName@", LayerText_LayerName)
-        if i+1 == inkSplashCount:
-            caracterSeparator = ""
+    nodes.append(render(
+        TEMPLATE_BACKGROUND,
+        name=BACKGROUND_NAME, global_out=global_out, width=width, height=height,
+        pos_x=merge_x, pos_y=last_y + Y_SPACE,
+    ))
+
+    nodes.append(render(
+        TEMPLATE_MEDIA_OUT,
+        name=MEDIAOUT_NAME, source_node=MULTIMERGE_NAME,
+        pos_x=merge_x + X_SPACE, pos_y=last_y,
+    ))
+
+    return TEMPLATE_SETTING.substitute(nodes=",\n".join(nodes), active_tool=MEDIAOUT_NAME)
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+def copy_to_clipboard(text):
+    """Copy text to the system clipboard. Returns True on success."""
+    if sys.platform.startswith("win"):
+        command = ["clip"]
+    elif sys.platform == "darwin":
+        command = ["pbcopy"]
+    else:
+        command = ["xclip", "-selection", "clipboard"]
+    try:
+        subprocess.run(command, input=text, text=True, check=True)
+        return True
+    except (OSError, subprocess.CalledProcessError):
+        return False
+
+
+def parse_args(argv=None):
+    def positive_int(minimum):
+        def check(value):
+            number = int(value)
+            if number < minimum:
+                raise argparse.ArgumentTypeError(f"must be >= {minimum}")
+            return number
+        return check
+
+    parser = argparse.ArgumentParser(
+        description="Generate animated ink splashes for DaVinci Resolve Fusion.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("count", nargs="?", type=positive_int(1), default=DEFAULT_COUNT,
+                        help="number of ink splashes (8 to 128 give the best results)")
+    parser.add_argument("frames", nargs="?", type=positive_int(MIN_FRAMES), default=DEFAULT_FRAMES,
+                        help="animation length in frames")
+    parser.add_argument("-o", "--output", default=DEFAULT_OUTPUT, help="output .setting file")
+    parser.add_argument("--width", type=positive_int(1), default=DEFAULT_WIDTH, help="frame width")
+    parser.add_argument("--height", type=positive_int(1), default=DEFAULT_HEIGHT, help="frame height")
+    parser.add_argument("--seed", type=int, help="random seed, to reproduce a result")
+    parser.add_argument("-c", "--clipboard", action="store_true",
+                        help="also copy the result to the clipboard (paste it in Fusion)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="print the generated text")
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    rng = random.Random(args.seed)
+    setting = build_setting(args.count, args.frames, args.width, args.height, rng)
+
+    if args.verbose:
+        print(setting)
+
+    with open(args.output, "w", encoding="utf-8") as file:
+        file.write(setting)
+    print(f"{args.count} ink splash(es) over {args.frames} frames written to {args.output}")
+
+    if args.clipboard:
+        if copy_to_clipboard(setting):
+            print("Copied to clipboard: paste it in the Fusion node editor.")
         else:
-            caracterSeparator = ","
-        multiMergeText += LayerText
-        multiMergeText = multiMergeText[:-1] + caracterSeparator
+            print("Could not copy to clipboard.", file=sys.stderr)
 
-    multiMergeText = multiMergeText + templateMultiMergeEnd
-    multiMergePosX = fastNoisePosX + 100
-    multiMergePosY = currentY
-    multiMergeText = multiMergeText.replace( "@OperatorInfoPosX@", str(multiMergePosX))
-    multiMergeText = multiMergeText.replace( "@OperatorInfoPosY@", str(multiMergePosY))
-    result = result + multiMergeText[:-1] + ","
 
-    # Generate Background
-    backGroundText = templateBackground
-    backGroundPosX = multiMergePosX
-    backGroundPosY = multiMergePosY + ySpace
-    backGroundText = backGroundText.replace( "@Name@", backGroundName)
-    backGroundText = backGroundText.replace( "@OperatorInfoPosX@", str(backGroundPosX))
-    backGroundText = backGroundText.replace( "@OperatorInfoPosY@", str(backGroundPosY))
-    result = result + backGroundText[:-1] + ","
-
-    # Generate MediaOut
-    mediaOutText = templateMediaOut
-    mediaOutName = "MediaOut1"
-    mediaOutPosX = multiMergePosX + 100
-    mediaOutPosY = currentY
-    mediaOutSourceNode = multiMergeName
-    mediaOutText = mediaOutText.replace( "@Name@", mediaOutName)
-    mediaOutText = mediaOutText.replace( "@OperatorInfoPosX@", str(mediaOutPosX))
-    mediaOutText = mediaOutText.replace( "@OperatorInfoPosY@", str(mediaOutPosY))
-    mediaOutText = mediaOutText.replace( "@SourceNode@", mediaOutSourceNode)
-    result = result + mediaOutText
-
-    result = templateStart[:-1] + result
-    result = result[:-1] + templateEnd
-    print(result)
-    
-    # File path
-    file_path = "output.setting"
-
-    # Open the file in write mode and write the text
-    with open(file_path, "w") as file:
-        file.write(result)
-
-# Main
 if __name__ == "__main__":
-    # Check input parameters
-    if len(sys.argv) > 1:
-        inkSplashCount = int(sys.argv[1])
-    else:
-        inkSplashCount = 3
-    if len(sys.argv) > 2:
-        framesCount = int(sys.argv[2])
-    else:
-        framesCount = 240
-
-    # Call main function with parameters
-    CreateInkSplashes(inkSplashCount, framesCount)
+    main()
