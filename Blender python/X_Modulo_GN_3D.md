@@ -84,6 +84,23 @@ Des liens de sens opposés, par exemple `1 → 9` et `9 → 1`, se superposent
 visuellement. La table est entière : les valeurs disponibles vont de 0 à
 10 000.
 
+## Points lumineux animés
+
+Par défaut, un point émissif parcourt chaque lien visible de longueur non
+nulle. Les départs sont décalés entre les liens ; chaque point revient au début
+après son trajet. Les points suivent aussi le filtre et disparaissent lorsque
+**Afficher les liens** est désactivé.
+
+Le matériau **X Modulo - Points lumineux** permet de modifier la couleur et la
+puissance du nœud Émission. Il est conservé lors des réexécutions du script.
+L'émission rend le point lumineux, mais ne crée pas automatiquement de halo :
+pour en ajouter au rendu, utiliser par exemple un nœud **Glare** dans le
+compositeur. L'éclairage des autres objets dépend du moteur de rendu.
+
+La durée initiale de 2 secondes donne 15 trajets pendant le tour de caméra
+de 30 secondes. Pour conserver une boucle commune sur les images 1 à 720,
+choisir une durée qui divise exactement 30 secondes.
+
 ## Filtrer les nombres
 
 Le réglage **Filtre des nombres** s'applique à toutes les répartitions :
@@ -284,6 +301,9 @@ nécessaire qu'il soit divisible par trois.
 | **Rayon sphere** | Rayon de la sphère de répartition | 1 |
 | **Afficher les liens** | Affiche ou masque les segments | Activé |
 | **Rayon des liens** | Épaisseur des segments | 0,002 |
+| **Afficher les points lumineux** | Anime un point sur chaque lien visible | Activé |
+| **Rayon des points lumineux** | Taille des points animés | 0,012 |
+| **Duree du trajet lumineux** | Durée d'un trajet en secondes | 2 |
 | **Afficher les points** | Affiche ou masque les points sélectionnés | Désactivé |
 | **Rayon des points** | Taille des points visibles | 0,01 |
 | **Afficher les numeros** | Affiche les indices d'origine des points sélectionnés | Désactivé |

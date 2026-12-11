@@ -38,6 +38,8 @@ import math
 #     ceux dont les deux extremites sont selectionnees restent visibles.
 #   Afficher les numeros : etiquettes orientees vers la camera, avec une
 #     taille reglable. Leur generation peut etre lente pour beaucoup de points.
+#   Points lumineux : un point emissif parcourt chaque lien visible non nul.
+#     La duree indique le temps d'un trajet ; les departs sont decales.
 #
 # A chaque execution, le modificateur X Modulo est remplace et ses reglages
 # reviennent aux valeurs par defaut. Les autres modificateurs sont conserves.
@@ -74,6 +76,10 @@ def create_modulo_nodes():
     socket("Points par anneau", "INPUT", "NodeSocketInt", 32, 1, 10000)
     socket("Afficher les liens", "INPUT", "NodeSocketBool", True)
     socket("Rayon des liens", "INPUT", "NodeSocketFloat", 0.002, 0.00001, 100.0)
+    socket("Afficher les points lumineux", "INPUT", "NodeSocketBool", True)
+    socket("Rayon des points lumineux", "INPUT", "NodeSocketFloat", 0.012, 0.00001, 100.0)
+    socket("Duree du trajet lumineux", "INPUT", "NodeSocketFloat", 2.0, 0.01, 10000.0,
+           "Duree en secondes pour parcourir un lien")
     socket("Afficher les points", "INPUT", "NodeSocketBool", False)
     socket("Rayon des points", "INPUT", "NodeSocketFloat", 0.01, 0.00001, 100.0)
     socket("Tours du colimacon", "INPUT", "NodeSocketFloat", 8.0, 0.0, 1000.0)
@@ -402,6 +408,66 @@ def create_modulo_nodes():
     connect(profile.outputs["Curve"], tubes.inputs["Profile Curve"])
     tubes.inputs["Fill Caps"].default_value = True
 
+    edge_vertices = node("GeometryNodeInputMeshEdgeVertices", "Extremites de chaque lien", 16)
+    store_start = node("GeometryNodeStoreNamedAttribute", "Depart du point lumineux", 17)
+    store_start.data_type = "FLOAT_VECTOR"
+    store_start.domain = "EDGE"
+    store_start.inputs["Name"].default_value = "x_modulo_depart_lumineux"
+    connect(delete_first.outputs["Geometry"], store_start.inputs["Geometry"])
+    connect(edge_vertices.outputs["Position 1"], store_start.inputs["Value"])
+    store_end = node("GeometryNodeStoreNamedAttribute", "Arrivee du point lumineux", 18)
+    store_end.data_type = "FLOAT_VECTOR"
+    store_end.domain = "EDGE"
+    store_end.inputs["Name"].default_value = "x_modulo_arrivee_lumineuse"
+    connect(store_start.outputs["Geometry"], store_end.inputs["Geometry"])
+    connect(edge_vertices.outputs["Position 2"], store_end.inputs["Value"])
+    distance = node("ShaderNodeVectorMath", "Longueur du lien", 17)
+    distance.operation = "DISTANCE"
+    connect(edge_vertices.outputs["Position 1"], distance.inputs[0])
+    connect(edge_vertices.outputs["Position 2"], distance.inputs[1])
+    light_points = node("GeometryNodeMeshToPoints", "Un point par lien", 19)
+    light_points.mode = "EDGES"
+    connect(store_end.outputs["Geometry"], light_points.inputs["Mesh"])
+    connect(math_node("GREATER_THAN", distance.outputs["Value"], 0.0, 18),
+            light_points.inputs["Selection"])
+    start = node("GeometryNodeInputNamedAttribute", "Lire le depart", 19)
+    start.data_type = "FLOAT_VECTOR"
+    start.inputs["Name"].default_value = "x_modulo_depart_lumineux"
+    end = node("GeometryNodeInputNamedAttribute", "Lire l'arrivee", 19)
+    end.data_type = "FLOAT_VECTOR"
+    end.inputs["Name"].default_value = "x_modulo_arrivee_lumineuse"
+    phase = node("FunctionNodeRandomValue", "Decalage par lien", 19)
+    phase.data_type = "FLOAT"
+    connect(index, phase.inputs["ID"])
+    time = node("GeometryNodeInputSceneTime", "Temps de la scene", 19)
+    progress = math_node("FLOORED_MODULO", math_node(
+        "ADD", math_node("DIVIDE", time.outputs["Seconds"], inputs.outputs["Duree du trajet lumineux"], 20),
+        phase.outputs["Value"], 20), 1.0, 21)
+    direction_light = node("ShaderNodeVectorMath", "Direction du trajet lumineux", 20)
+    direction_light.operation = "SUBTRACT"
+    connect(end.outputs["Attribute"], direction_light.inputs[0])
+    connect(start.outputs["Attribute"], direction_light.inputs[1])
+    offset_light = node("ShaderNodeVectorMath", "Progression du point lumineux", 21)
+    offset_light.operation = "SCALE"
+    connect(direction_light.outputs["Vector"], offset_light.inputs[0])
+    connect(progress, offset_light.inputs["Scale"])
+    position_light = node("ShaderNodeVectorMath", "Position du point lumineux", 22)
+    position_light.operation = "ADD"
+    connect(start.outputs["Attribute"], position_light.inputs[0])
+    connect(offset_light.outputs["Vector"], position_light.inputs[1])
+    move_light = node("GeometryNodeSetPosition", "Animer les points lumineux", 22)
+    connect(light_points.outputs["Points"], move_light.inputs["Geometry"])
+    connect(position_light.outputs["Vector"], move_light.inputs["Position"])
+    light_dot = node("GeometryNodeMeshIcoSphere", "Point lumineux", 20)
+    light_dot.inputs["Subdivisions"].default_value = 2
+    connect(inputs.outputs["Rayon des points lumineux"], light_dot.inputs["Radius"])
+    light_material = node("GeometryNodeSetMaterial", "Materiau lumineux", 21)
+    connect(light_dot.outputs["Mesh"], light_material.inputs["Geometry"])
+    light_material.inputs["Material"].default_value = luminous_material()
+    light_instances = node("GeometryNodeInstanceOnPoints", "Points lumineux", 23)
+    connect(move_light.outputs["Geometry"], light_instances.inputs["Points"])
+    connect(light_material.outputs["Geometry"], light_instances.inputs["Instance"])
+
     dot = node("GeometryNodeMeshIcoSphere", "Point visible", 13)
     dot.inputs["Subdivisions"].default_value = 1
     connect(inputs.outputs["Rayon des points"], dot.inputs["Radius"])
@@ -451,16 +517,36 @@ def create_modulo_nodes():
     connect(text_transform.outputs["Geometry"], foreach_out.inputs["Geometry"])
 
     visible_lines = switch("GEOMETRY", inputs.outputs["Afficher les liens"], None, tubes.outputs["Mesh"], 18)
+    show_lights = boolean_node("AND", inputs.outputs["Afficher les liens"],
+                               inputs.outputs["Afficher les points lumineux"], 23)
+    visible_lights = switch("GEOMETRY", show_lights, None, light_instances.outputs["Instances"], 24)
     visible_points = switch("GEOMETRY", inputs.outputs["Afficher les points"], None, realized.outputs["Geometry"], 18)
     visible_numbers = switch("GEOMETRY", inputs.outputs["Afficher les numeros"],
                              None, next(s for s in foreach_out.outputs if s.identifier == "Generation_0"), 24)
     join = node("GeometryNodeJoinGeometry", "Resultat", 25)
     connect(visible_lines, join.inputs["Geometry"])
+    connect(visible_lights, join.inputs["Geometry"])
     connect(visible_points, join.inputs["Geometry"])
     connect(visible_numbers, join.inputs["Geometry"])
     outputs.location = (26 * 230, 0)
     connect(join.outputs["Geometry"], outputs.inputs["Geometry"])
     return group
+
+
+def luminous_material():
+    material = next((mat for mat in bpy.data.materials if mat.get("x_modulo_luminous")), None)
+    if material is None:
+        material = bpy.data.materials.new("X Modulo - Points lumineux")
+        material["x_modulo_luminous"] = True
+        material.use_nodes = True
+        nodes = material.node_tree.nodes
+        nodes.clear()
+        emission = nodes.new("ShaderNodeEmission")
+        emission.inputs["Color"].default_value = (0.25, 0.7, 1.0, 1.0)
+        emission.inputs["Strength"].default_value = 10.0
+        output = nodes.new("ShaderNodeOutputMaterial")
+        material.node_tree.links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    return material
 
 
 def validate_scene(scene):
